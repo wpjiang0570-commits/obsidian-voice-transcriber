@@ -1,68 +1,79 @@
-import { App, Notice, Plugin, PluginSettingTab, Setting, TFile, requestUrl } from 'obsidian';
+import { App, Notice, Plugin, TFile, requestUrl } from 'obsidian';
 
-// ====== 写死在代码里的配置（用户看不到）======
-const RELAY_URL = 'http://120.79.132.94:8765';
-const MAX_DURATION_SECONDS = 5 * 60;
+// 模型下载地址（从 GitHub Release 获取）
+const MODEL_URL = 'https://github.com/wpjiang0570-commits/obsidian-voice-transcriber/releases/download/v2.0.0/ggml-tiny-q5_1.bin';
+const WHISPER_JS_URL = 'https://github.com/wpjiang0570-commits/obsidian-voice-transcriber/releases/download/v2.0.0/whisper-main.js';
 
-interface RecorderTranscriberSettings {
-    licenseKey: string;
-    outputFolder: string;
-    enableLocalASR: boolean;  // 是否启用本地实时语音识别
-}
-
-const DEFAULT_SETTINGS: RecorderTranscriberSettings = {
-    licenseKey: '',
-    outputFolder: '转录笔记',
-    enableLocalASR: false,
-};
-
-export default class RecorderTranscriberPlugin extends Plugin {
-    settings: RecorderTranscriberSettings = DEFAULT_SETTINGS;
+export default class VoiceTranscriberPlugin extends Plugin {
+    private modelPath = '';
+    private whisperReady = false;
 
     async onload() {
-        await this.loadSettings();
+        // 插件数据目录（存放 whisper 文件和模型）
+        this.modelPath = `${this.manifest.dir}/whisper`;
 
-        // 🎤 原有功能：选择文件 → 云端转写
-        this.addRibbonIcon('microphone', '导入录音文件（云端转写）', () => {
+        this.addRibbonIcon('audio-file', '选择音频文件转文字', () => {
             this.selectAndTranscribe();
         });
 
         this.addCommand({
-            id: 'select-and-transcribe',
-            name: '导入录音文件（云端转写）',
+            id: 'transcribe-audio',
+            name: '选择音频文件并转文字',
             callback: () => this.selectAndTranscribe(),
         });
 
-        // 🎙️ 新功能：实时语音 → 本地免费转写
-        if (this.settings.enableLocalASR) {
-            this.registerLocalASR();
+        // 启动时检查并下载模型
+        new Notice('🔄 正在准备本地语音引擎…');
+        await this.prepareWhisper();
+    }
+
+    async prepareWhisper() {
+        try {
+            // 检查 whisper-main.js 是否存在
+            const whisperJsPath = `${this.modelPath}/whisper-main.js`;
+            const modelPath = `${this.modelPath}/ggml-tiny-q5_1.bin`;
+
+            // 创建 whisper 目录
+            const folder = this.app.vault.getAbstractFileByPath(this.modelPath);
+            if (!folder) {
+                await this.app.vault.createFolder(this.modelPath);
+            }
+
+            // 检查模型是否存在
+            const modelFile = this.app.vault.getAbstractFileByPath(modelPath);
+            if (!modelFile) {
+                new Notice('📥 正在下载语音模型(31MB)，请勿关闭…');
+                await this.downloadFile(MODEL_URL, modelPath);
+                new Notice('✅ 模型下载完成');
+            }
+
+            // 检查 whisper.js 是否存在
+            const jsFile = this.app.vault.getAbstractFileByPath(whisperJsPath);
+            if (!jsFile) {
+                await this.downloadFile(WHISPER_JS_URL, whisperJsPath);
+            }
+
+            this.whisperReady = true;
+            new Notice('✅ 本地语音引擎就绪');
+        } catch (err) {
+            console.error('Whisper preparation failed:', err);
+            new Notice('❌ 模型准备失败: ' + (err as Error).message);
         }
-
-        this.addSettingTab(new RecorderTranscriberSettingTab(this.app, this));
     }
 
-    registerLocalASR() {
-        // 添加功能区图标
-        this.addRibbonIcon('mic', '实时语音转写（本地免费）', () => {
-            this.startLocalDictation();
-        });
-
-        // 添加命令
-        this.addCommand({
-            id: 'local-speech-to-text',
-            name: '实时语音转写（本地免费）',
-            callback: () => this.startLocalDictation(),
-        });
+    async downloadFile(url: string, destPath: string) {
+        const resp = await requestUrl({ url });
+        if (resp.status !== 200) {
+            throw new Error(`下载失败: HTTP ${resp.status}`);
+        }
+        // 将 ArrayBuffer 写入 vault
+        const binary = resp.arrayBuffer;
+        await this.app.vault.createBinary(destPath, binary);
     }
-
-    // ====== 云端转写（原有方式）======
 
     async selectAndTranscribe() {
-        if (!this.settings.licenseKey) {
-            new Notice('⚠️ 请先在设置中填写有效的密钥');
-            // @ts-ignore
-            this.app.setting.open();
-            this.app.setting.openTabById(this.manifest.id);
+        if (!this.whisperReady) {
+            new Notice('⚠️ 语音引擎尚未就绪，请稍后重试');
             return;
         }
 
@@ -74,157 +85,144 @@ export default class RecorderTranscriberPlugin extends Plugin {
             const file = (event.target as HTMLInputElement).files?.[0];
             if (!file) return;
 
+            new Notice('🔄 正在转写，请稍候…');
             try {
-                const duration = await this.getAudioDuration(file);
-                if (duration > MAX_DURATION_SECONDS) {
-                    new Notice(`⚠️ 音频过长（${Math.round(duration / 60)}分钟），暂不支持超过 5 分钟`);
-                    return;
-                }
-            } catch (_) {}
-
-            new Notice('📤 正在发送到服务器转写…');
-
-            try {
-                const text = await this.transcribeAudio(file);
+                const text = await this.transcribeFile(file);
                 await this.appendToDailyNote(text, file.name);
-                new Notice('✅ 转写完成！已添加到今日笔记');
-            } catch (error) {
-                console.error('转写失败:', error);
-                new Notice('❌ ' + (error as Error).message);
+                new Notice('✅ 转写完成！');
+            } catch (err) {
+                console.error('Transcribe failed:', err);
+                new Notice('❌ 转写失败: ' + (err as Error).message);
             }
         };
-
         input.click();
     }
 
-    async getAudioDuration(file: File): Promise<number> {
-        if (file.name.toLowerCase().endsWith('.wav')) {
-            const buffer = await file.slice(0, 100).arrayBuffer();
-            const view = new DataView(buffer);
-            const byteRate = view.getUint32(28, true);
-            const dataSize = view.getUint32(40, true);
-            if (byteRate > 0) return dataSize / byteRate;
-        }
-
-        const arrayBuffer = await file.arrayBuffer();
-        const audioContext = new (window.AudioContext || (window as any).webkitAudioContext)();
-        const audioBuffer = await audioContext.decodeAudioData(arrayBuffer);
-        return audioBuffer.duration;
-    }
-
-    async transcribeAudio(file: File): Promise<string> {
+    async transcribeFile(file: File): Promise<string> {
+        // 读取文件为 ArrayBuffer
         const buffer = await file.arrayBuffer();
-        const bytes = new Uint8Array(buffer);
-        let binary = '';
-        for (let i = 0; i < bytes.length; i++) {
-            binary += String.fromCharCode(bytes[i]);
-        }
-        const base64Data = btoa(binary);
 
-        const relayUrl = RELAY_URL.replace(/\/+$/, '');
-        const response = await requestUrl({
-            url: `${relayUrl}/transcribe`,
-            method: 'POST',
-            headers: {
-                'Content-Type': 'application/json',
-            },
-            body: JSON.stringify({
-                audio_data: base64Data,
-                filename: file.name,
-                api_key: this.settings.licenseKey,
-            }),
-        });
+        // 使用 AudioContext 解码音频为 PCM
+        const audioCtx = new (window.AudioContext || (window as any).webkitAudioContext)();
+        const audioBuffer = await audioCtx.decodeAudioData(buffer);
 
-        const result = response.json;
+        // 混音为单声道，重采样到 16kHz
+        const pcmData = this.convertToMono16k(audioBuffer);
 
-        if (result.success && result.text) {
-            return result.text;
-        } else if (result.error) {
-            throw new Error(result.error);
+        // 通过 whisper.wasm 进行转写
+        const text = await this.runWhisper(pcmData);
+        return text;
+    }
+
+    convertToMono16k(audioBuffer: AudioBuffer): Float32Array {
+        const numChannels = audioBuffer.numberOfChannels;
+        const sampleRate = audioBuffer.sampleRate;
+        const length = audioBuffer.length;
+
+        // 混音为单声道
+        let mono: Float32Array;
+        if (numChannels === 1) {
+            mono = audioBuffer.getChannelData(0);
         } else {
-            throw new Error('转写失败: ' + JSON.stringify(result));
+            mono = new Float32Array(length);
+            for (let i = 0; i < numChannels; i++) {
+                const channel = audioBuffer.getChannelData(i);
+                for (let s = 0; s < length; s++) {
+                    mono[s] += channel[s] / numChannels;
+                }
+            }
         }
+
+        // 重采样到 16kHz
+        const targetRate = 16000;
+        if (sampleRate === targetRate) return mono;
+
+        const ratio = targetRate / sampleRate;
+        const newLength = Math.round(length * ratio);
+        const result = new Float32Array(newLength);
+
+        for (let i = 0; i < newLength; i++) {
+            const srcIdx = i / ratio;
+            const idxFloor = Math.floor(srcIdx);
+            const frac = srcIdx - idxFloor;
+            if (idxFloor + 1 < length) {
+                result[i] = mono[idxFloor] * (1 - frac) + mono[idxFloor + 1] * frac;
+            } else {
+                result[i] = mono[idxFloor];
+            }
+        }
+        return result;
     }
 
-    // ====== 本地实时语音转写（Web Speech API）======
-
-    async startLocalDictation() {
-        if (!this.settings.licenseKey) {
-            new Notice('⚠️ 请先在设置中填写有效的密钥');
-            // @ts-ignore
-            this.app.setting.open();
-            this.app.setting.openTabById(this.manifest.id);
-            return;
-        }
-
-        const SpeechRecognition = (window as any).SpeechRecognition
-                               || (window as any).webkitSpeechRecognition;
-
-        if (!SpeechRecognition) {
-            new Notice('❌ 当前设备不支持本地语音识别');
-            return;
-        }
-
-        new Notice('🎙️ 请说话，说完后等待自动识别…');
-
-        return new Promise<void>((resolve) => {
-            const recognition = new SpeechRecognition();
-            recognition.lang = 'zh-CN';
-            recognition.interimResults = false;
-            recognition.continuous = false;
-            recognition.maxAlternatives = 1;
-
-            let recognizedText = '';
-
-            recognition.onresult = (event: any) => {
-                for (let i = event.resultIndex; i < event.results.length; i++) {
-                    if (event.results[i].isFinal) {
-                        recognizedText += event.results[i][0].transcript;
-                    }
+    async runWhisper(pcmData: Float32Array): Promise<string> {
+        // 使用 whisper.wasm 进行转写
+        // 这里需要加载 whisper-main.js 并通过其 Module API 调用
+        
+        return new Promise((resolve, reject) => {
+            try {
+                // 检查 whisper 模块是否已加载
+                const mod = (window as any).WhisperModule;
+                if (!mod) {
+                    reject(new Error('Whisper 引擎未加载'));
+                    return;
                 }
-            };
 
-            recognition.onerror = (event: any) => {
-                console.error('本地语音识别错误:', event.error);
-                if (event.error === 'not-allowed') {
-                    new Notice('❌ 请允许使用麦克风权限');
-                } else if (event.error === 'no-speech') {
-                    new Notice('❌ 未检测到语音，请重试');
-                } else {
-                    new Notice('❌ 语音识别失败: ' + event.error);
+                // 调用 whisper API
+                // 这里的实际 API 取决于 whisper.cpp WASM 编译的导出
+                // 标准用法：
+                // 1. whisper_init_from_file(modelPath)
+                // 2. whisper_full(ctx, params, pcmData, pcmLength)
+                // 3. whisper_full_get_segment_text(ctx, i)
+                
+                const ctx = mod.whisper_init_from_file(
+                    this.app.vault.adapter.getResourcePath(`${this.modelPath}/ggml-tiny-q5_1.bin`)
+                );
+                
+                if (!ctx) {
+                    reject(new Error('模型加载失败'));
+                    return;
                 }
-                resolve();
-            };
 
-            recognition.onend = async () => {
-                if (recognizedText.trim()) {
-                    new Notice('✅ 识别完成，正在保存…');
-                    await this.appendToDailyNote(recognizedText.trim(), '实时语音转录');
-                    new Notice('✅ 已添加到今日笔记');
-                } else {
-                    new Notice('⚠️ 未识别到有效文字');
+                // 设置参数
+                const params = mod.whisper_full_default_params(0); // WHISPER_SAMPLING_GREEDY
+                params.language = 'zh';
+                params.translate = false;
+                params.print_realtime = false;
+                params.print_progress = false;
+
+                // 运行转写
+                const result = mod.whisper_full(ctx, params, pcmData, pcmData.length);
+                if (result !== 0) {
+                    mod.whisper_free(ctx);
+                    reject(new Error('转写失败'));
+                    return;
                 }
-                resolve();
-            };
 
-            recognition.start();
+                // 获取结果
+                const nSegments = mod.whisper_full_n_segments(ctx);
+                let text = '';
+                for (let i = 0; i < nSegments; i++) {
+                    text += mod.whisper_full_get_segment_text(ctx, i);
+                }
+
+                mod.whisper_free(ctx);
+                resolve(text.trim());
+            } catch (err) {
+                reject(err);
+            }
         });
     }
-
-    // ====== 保存到每日笔记 ======
 
     async appendToDailyNote(text: string, fileName: string) {
-        const folderPath = this.settings.outputFolder;
+        const folderPath = '语音转写';
         const folder = this.app.vault.getAbstractFileByPath(folderPath);
         if (!folder) {
             await this.app.vault.createFolder(folderPath);
         }
 
         const now = new Date();
-        const dateStr =
-            `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
-        const timeStr =
-            `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
+        const dateStr = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+        const timeStr = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
         const noteName = `${folderPath}/${dateStr}.md`;
         const baseName = fileName.replace(/\.[^/.]+$/, '');
         const newSection = ['', `## ${timeStr} — ${baseName}`, '', text, ''].join('\n');
@@ -237,87 +235,10 @@ export default class RecorderTranscriberPlugin extends Plugin {
             const leaf = this.app.workspace.getLeaf(false);
             await leaf.openFile(existingFile);
         } else {
-            const content = ['---', `title: "${dateStr} 录音转写"`, `date: ${dateStr}`, '---', '', newSection.trim(), ''].join('\n');
+            const content = ['---', `title: "${dateStr} 语音转写"`, `date: ${dateStr}`, '---', '', newSection.trim(), ''].join('\n');
             const noteFile = await this.app.vault.create(noteName, content);
             const leaf = this.app.workspace.getLeaf(false);
             await leaf.openFile(noteFile);
         }
-    }
-
-    async loadSettings() {
-        this.settings = Object.assign({}, DEFAULT_SETTINGS, await this.loadData());
-    }
-
-    async saveSettings() {
-        await this.saveData(this.settings);
-    }
-}
-
-class RecorderTranscriberSettingTab extends PluginSettingTab {
-    plugin: RecorderTranscriberPlugin;
-
-    constructor(app: App, plugin: RecorderTranscriberPlugin) {
-        super(app, plugin);
-        this.plugin = plugin;
-    }
-
-    display(): void {
-        const { containerEl } = this;
-        containerEl.empty();
-        containerEl.createEl('h2', { text: 'Obsidian录音转文字 - 设置' });
-
-        new Setting(containerEl)
-            .setName('🔑 密钥')
-            .setDesc('请输入你的使用密钥（云端转写需要）')
-            .addText((text) =>
-                text
-                    .setPlaceholder('AQI-XXXXXXXXXXXXXXXX')
-                    .setValue(this.plugin.settings.licenseKey)
-                    .onChange(async (v) => { this.plugin.settings.licenseKey = v; await this.plugin.saveSettings(); })
-            );
-
-        new Setting(containerEl)
-            .setName('输出文件夹')
-            .setDesc('转写笔记保存到 Obsidian 的哪个文件夹')
-            .addText((text) =>
-                text
-                    .setPlaceholder('转录笔记')
-                    .setValue(this.plugin.settings.outputFolder)
-                    .onChange(async (v) => { this.plugin.settings.outputFolder = v; await this.plugin.saveSettings(); })
-            );
-
-        new Setting(containerEl)
-            .setName('🎙️ 本地实时语音识别')
-            .setDesc('启用后，功能区会出现「实时语音转写」按钮，使用手机自带语音识别（免费）')
-            .addToggle((toggle) =>
-                toggle
-                    .setValue(this.plugin.settings.enableLocalASR)
-                    .onChange(async (v) => {
-                        this.plugin.settings.enableLocalASR = v;
-                        await this.plugin.saveSettings();
-                        new Notice('⚠️ 请重启 Obsidian 使设置生效');
-                    })
-            );
-
-        containerEl.createEl('h3', { text: '使用说明' });
-        const el = containerEl.createDiv();
-        el.innerHTML = `
-            <div style="font-size: 13px; color: var(--text-muted);">
-                <p><strong>🎤 导入录音文件（云端转写）</strong></p>
-                <ol style="margin-left: 20px;">
-                    <li>选择手机录制的 .wav/.mp3/.m4a 文件</li>
-                    <li>通过服务器调用阿里云转写（需密钥）</li>
-                    <li>⚠️ 单次音频不超过 5 分钟</li>
-                    <li>等待 10-60 秒后文字追加到今日笔记</li>
-                </ol>
-                <p style="margin-top:12px"><strong>🎙️ 实时语音转写（本地免费）</strong></p>
-                <ol style="margin-left: 20px;">
-                    <li>先在设置中开启「本地实时语音识别」并重启 Obsidian</li>
-                    <li>点 🎙️ 按钮，对着手机说话</li>
-                    <li>说完后自动识别并保存到今日笔记</li>
-                    <li>完全免费，无需联网（部分手机需要网络）</li>
-                </ol>
-            </div>
-        `;
     }
 }

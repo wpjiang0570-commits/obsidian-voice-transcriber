@@ -1,1 +1,1 @@
-{"id":"obsidian-recorder-transcriber","name":"Obsidian录音转文字","version":"1.2.0","minAppVersion":"0.15.0","description":"将录音文件转为文字并保存为笔记（含密钥管理）","author":"阿七","isDesktopOnly":false}
+{"id":"obsidian-voice-transcriber","name":"语音转文字","version":"2.0.0","minAppVersion":"0.15.0","description":"用手机或电脑麦克风录音，自动转成文字并保存为笔记","author":"阿七","isDesktopOnly":false}
