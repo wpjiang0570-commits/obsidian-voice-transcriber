@@ -29,11 +29,13 @@ var WHISPER_JS_URL = "https://github.com/wpjiang0570-commits/obsidian-voice-tran
 var VoiceTranscriberPlugin = class extends import_obsidian.Plugin {
   constructor() {
     super(...arguments);
-    this.modelPath = "";
-    this.whisperReady = false;
+    this.whisperDir = "";
+    this.engineReady = false;
+    this.fsModelLoaded = false;
+    this.instance = null;
   }
   async onload() {
-    this.modelPath = `${this.manifest.dir}/whisper`;
+    this.whisperDir = `${this.manifest.dir}/whisper`;
     this.addRibbonIcon("audio-file", "\u9009\u62E9\u97F3\u9891\u6587\u4EF6\u8F6C\u6587\u5B57", () => {
       this.selectAndTranscribe();
     });
@@ -42,44 +44,73 @@ var VoiceTranscriberPlugin = class extends import_obsidian.Plugin {
       name: "\u9009\u62E9\u97F3\u9891\u6587\u4EF6\u5E76\u8F6C\u6587\u5B57",
       callback: () => this.selectAndTranscribe()
     });
-    new import_obsidian.Notice("\u{1F504} \u6B63\u5728\u51C6\u5907\u672C\u5730\u8BED\u97F3\u5F15\u64CE\u2026");
-    await this.prepareWhisper();
+    new import_obsidian.Notice("\u{1F504} \u6B63\u5728\u51C6\u5907\u8BED\u97F3\u5F15\u64CE\u2026");
+    this.prepareWhisper().catch((err) => {
+      console.error("Whisper \u51C6\u5907\u5931\u8D25:", err);
+      new import_obsidian.Notice("\u274C \u8BED\u97F3\u5F15\u64CE\u51C6\u5907\u5931\u8D25: " + err.message);
+    });
   }
+  // ===== 引擎与模型准备 =====
   async prepareWhisper() {
-    try {
-      const whisperJsPath = `${this.modelPath}/whisper-main.js`;
-      const modelPath = `${this.modelPath}/ggml-tiny-q5_1.bin`;
-      const folder = this.app.vault.getAbstractFileByPath(this.modelPath);
-      if (!folder) {
-        await this.app.vault.createFolder(this.modelPath);
-      }
-      const modelFile = this.app.vault.getAbstractFileByPath(modelPath);
-      if (!modelFile) {
-        new import_obsidian.Notice("\u{1F4E5} \u6B63\u5728\u4E0B\u8F7D\u8BED\u97F3\u6A21\u578B(31MB)\uFF0C\u8BF7\u52FF\u5173\u95ED\u2026");
-        await this.downloadFile(MODEL_URL, modelPath);
-        new import_obsidian.Notice("\u2705 \u6A21\u578B\u4E0B\u8F7D\u5B8C\u6210");
-      }
-      const jsFile = this.app.vault.getAbstractFileByPath(whisperJsPath);
-      if (!jsFile) {
-        await this.downloadFile(WHISPER_JS_URL, whisperJsPath);
-      }
-      this.whisperReady = true;
-      new import_obsidian.Notice("\u2705 \u672C\u5730\u8BED\u97F3\u5F15\u64CE\u5C31\u7EEA");
-    } catch (err) {
-      console.error("Whisper preparation failed:", err);
-      new import_obsidian.Notice("\u274C \u6A21\u578B\u51C6\u5907\u5931\u8D25: " + err.message);
+    if (!this.app.vault.getAbstractFileByPath(this.whisperDir)) {
+      await this.app.vault.createFolder(this.whisperDir);
     }
+    const modelPath = `${this.whisperDir}/ggml-tiny-q5_1.bin`;
+    if (!this.app.vault.getAbstractFileByPath(modelPath)) {
+      new import_obsidian.Notice("\u{1F4E5} \u6B63\u5728\u4E0B\u8F7D\u8BED\u97F3\u6A21\u578B(31MB)\uFF0C\u8BF7\u52FF\u5173\u95ED\u2026");
+      await this.downloadFile(MODEL_URL, modelPath);
+      new import_obsidian.Notice("\u2705 \u6A21\u578B\u4E0B\u8F7D\u5B8C\u6210");
+    }
+    const jsPath = `${this.whisperDir}/whisper-main.js`;
+    if (!this.app.vault.getAbstractFileByPath(jsPath)) {
+      await this.downloadFile(WHISPER_JS_URL, jsPath);
+    }
+    await this.loadWhisperEngine(jsPath);
+    this.engineReady = true;
+    new import_obsidian.Notice("\u2705 \u8BED\u97F3\u5F15\u64CE\u5C31\u7EEA");
   }
   async downloadFile(url, destPath) {
     const resp = await (0, import_obsidian.requestUrl)({ url });
     if (resp.status !== 200) {
       throw new Error(`\u4E0B\u8F7D\u5931\u8D25: HTTP ${resp.status}`);
     }
-    const binary = resp.arrayBuffer;
-    await this.app.vault.createBinary(destPath, binary);
+    await this.app.vault.createBinary(destPath, resp.arrayBuffer);
   }
+  // 加载并执行 whisper-main.js（emscripten 单文件 WASM 模块）
+  async loadWhisperEngine(jsPath) {
+    const g = window;
+    const bin = await this.app.vault.adapter.readBinary(jsPath);
+    const code = new TextDecoder("utf-8").decode(bin);
+    if (!g.Module || typeof g.Module !== "object") {
+      g.Module = {};
+    }
+    g.Module.print = (t) => console.log("[whisper]", t);
+    g.Module.printErr = (t) => console.error("[whisper]", t);
+    const ready = new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error("\u5F15\u64CE\u52A0\u8F7D\u8D85\u65F6")), 9e4);
+      const check = () => {
+        if (typeof g.Module.init === "function" && typeof g.Module.full_default === "function") {
+          clearTimeout(timer);
+          resolve();
+        } else {
+          setTimeout(check, 300);
+        }
+      };
+      const orig = g.Module.onRuntimeInitialized;
+      g.Module.onRuntimeInitialized = () => {
+        if (typeof orig === "function")
+          orig();
+        check();
+      };
+      setTimeout(check, 300);
+    });
+    const fn = new Function(code);
+    fn.call(g);
+    await ready;
+  }
+  // ===== 转写 =====
   async selectAndTranscribe() {
-    if (!this.whisperReady) {
+    if (!this.engineReady) {
       new import_obsidian.Notice("\u26A0\uFE0F \u8BED\u97F3\u5F15\u64CE\u5C1A\u672A\u5C31\u7EEA\uFF0C\u8BF7\u7A0D\u540E\u91CD\u8BD5");
       return;
     }
@@ -97,7 +128,7 @@ var VoiceTranscriberPlugin = class extends import_obsidian.Plugin {
         await this.appendToDailyNote(text, file.name);
         new import_obsidian.Notice("\u2705 \u8F6C\u5199\u5B8C\u6210\uFF01");
       } catch (err) {
-        console.error("Transcribe failed:", err);
+        console.error("\u8F6C\u5199\u5931\u8D25:", err);
         new import_obsidian.Notice("\u274C \u8F6C\u5199\u5931\u8D25: " + err.message);
       }
     };
@@ -108,8 +139,7 @@ var VoiceTranscriberPlugin = class extends import_obsidian.Plugin {
     const audioCtx = new (window.AudioContext || window.webkitAudioContext)();
     const audioBuffer = await audioCtx.decodeAudioData(buffer);
     const pcmData = this.convertToMono16k(audioBuffer);
-    const text = await this.runWhisper(pcmData);
-    return text;
+    return await this.runWhisper(pcmData);
   }
   convertToMono16k(audioBuffer) {
     const numChannels = audioBuffer.numberOfChannels;
@@ -146,43 +176,34 @@ var VoiceTranscriberPlugin = class extends import_obsidian.Plugin {
     return result;
   }
   async runWhisper(pcmData) {
-    return new Promise((resolve, reject) => {
+    var _a, _b;
+    const g = window;
+    if (typeof ((_a = g.Module) == null ? void 0 : _a.init) !== "function" || typeof ((_b = g.Module) == null ? void 0 : _b.full_default) !== "function") {
+      throw new Error("\u8BED\u97F3\u5F15\u64CE\u672A\u52A0\u8F7D");
+    }
+    if (!this.fsModelLoaded) {
+      const modelPath = `${this.whisperDir}/ggml-tiny-q5_1.bin`;
+      const modelBin = await this.app.vault.adapter.readBinary(modelPath);
       try {
-        const mod = window.WhisperModule;
-        if (!mod) {
-          reject(new Error("Whisper \u5F15\u64CE\u672A\u52A0\u8F7D"));
-          return;
-        }
-        const ctx = mod.whisper_init_from_file(
-          this.app.vault.adapter.getResourcePath(`${this.modelPath}/ggml-tiny-q5_1.bin`)
-        );
-        if (!ctx) {
-          reject(new Error("\u6A21\u578B\u52A0\u8F7D\u5931\u8D25"));
-          return;
-        }
-        const params = mod.whisper_full_default_params(0);
-        params.language = "zh";
-        params.translate = false;
-        params.print_realtime = false;
-        params.print_progress = false;
-        const result = mod.whisper_full(ctx, params, pcmData, pcmData.length);
-        if (result !== 0) {
-          mod.whisper_free(ctx);
-          reject(new Error("\u8F6C\u5199\u5931\u8D25"));
-          return;
-        }
-        const nSegments = mod.whisper_full_n_segments(ctx);
-        let text = "";
-        for (let i = 0; i < nSegments; i++) {
-          text += mod.whisper_full_get_segment_text(ctx, i);
-        }
-        mod.whisper_free(ctx);
-        resolve(text.trim());
-      } catch (err) {
-        reject(err);
+        g.Module.FS_unlink("whisper.bin");
+      } catch (_) {
       }
-    });
+      g.Module.FS_createDataFile("/", "whisper.bin", new Uint8Array(modelBin), true, true);
+      this.fsModelLoaded = true;
+    }
+    if (!this.instance) {
+      this.instance = g.Module.init("whisper.bin");
+      if (!this.instance) {
+        throw new Error("\u6A21\u578B\u52A0\u8F7D\u5931\u8D25");
+      }
+    }
+    const text = g.Module.full_default(this.instance, pcmData, "zh", 4, false);
+    if (!text) {
+      throw new Error("\u672A\u8BC6\u522B\u5230\u6709\u6548\u6587\u5B57");
+    }
+    return String(text).trim();
   }
+  // ===== 保存笔记 =====
   async appendToDailyNote(text, fileName) {
     const folderPath = "\u8BED\u97F3\u8F6C\u5199";
     const folder = this.app.vault.getAbstractFileByPath(folderPath);

@@ -1,16 +1,17 @@
 import { App, Notice, Plugin, TFile, requestUrl } from 'obsidian';
 
-// 模型下载地址（首次使用时自动下载，从 GitHub Release 获取更稳定）
+// 模型和引擎下载地址（首次使用时自动下载）
 const MODEL_URL = 'https://github.com/wpjiang0570-commits/obsidian-voice-transcriber/releases/download/v2.0.0/ggml-tiny-q5_1.bin';
 const WHISPER_JS_URL = 'https://github.com/wpjiang0570-commits/obsidian-voice-transcriber/releases/download/v2.0.0/whisper-main.js';
 
 export default class VoiceTranscriberPlugin extends Plugin {
-    private modelPath = '';
-    private whisperReady = false;
+    private whisperDir = '';
+    private engineReady = false;
+    private fsModelLoaded = false;
+    private instance: any = null;
 
     async onload() {
-        // 插件数据目录（存放 whisper 文件和模型）
-        this.modelPath = `${this.manifest.dir}/whisper`;
+        this.whisperDir = `${this.manifest.dir}/whisper`;
 
         this.addRibbonIcon('audio-file', '选择音频文件转文字', () => {
             this.selectAndTranscribe();
@@ -22,43 +23,40 @@ export default class VoiceTranscriberPlugin extends Plugin {
             callback: () => this.selectAndTranscribe(),
         });
 
-        // 启动时检查并下载模型
-        new Notice('🔄 正在准备本地语音引擎…');
-        await this.prepareWhisper();
+        // 启动时准备引擎（不阻塞界面）
+        new Notice('🔄 正在准备语音引擎…');
+        this.prepareWhisper().catch((err) => {
+            console.error('Whisper 准备失败:', err);
+            new Notice('❌ 语音引擎准备失败: ' + (err as Error).message);
+        });
     }
 
+    // ===== 引擎与模型准备 =====
+
     async prepareWhisper() {
-        try {
-            // 检查 whisper-main.js 是否存在
-            const whisperJsPath = `${this.modelPath}/whisper-main.js`;
-            const modelPath = `${this.modelPath}/ggml-tiny-q5_1.bin`;
-
-            // 创建 whisper 目录
-            const folder = this.app.vault.getAbstractFileByPath(this.modelPath);
-            if (!folder) {
-                await this.app.vault.createFolder(this.modelPath);
-            }
-
-            // 检查模型是否存在
-            const modelFile = this.app.vault.getAbstractFileByPath(modelPath);
-            if (!modelFile) {
-                new Notice('📥 正在下载语音模型(31MB)，请勿关闭…');
-                await this.downloadFile(MODEL_URL, modelPath);
-                new Notice('✅ 模型下载完成');
-            }
-
-            // 检查 whisper.js 是否存在
-            const jsFile = this.app.vault.getAbstractFileByPath(whisperJsPath);
-            if (!jsFile) {
-                await this.downloadFile(WHISPER_JS_URL, whisperJsPath);
-            }
-
-            this.whisperReady = true;
-            new Notice('✅ 本地语音引擎就绪');
-        } catch (err) {
-            console.error('Whisper preparation failed:', err);
-            new Notice('❌ 模型准备失败: ' + (err as Error).message);
+        // 创建 whisper 数据目录
+        if (!this.app.vault.getAbstractFileByPath(this.whisperDir)) {
+            await this.app.vault.createFolder(this.whisperDir);
         }
+
+        // 下载模型（31MB）
+        const modelPath = `${this.whisperDir}/ggml-tiny-q5_1.bin`;
+        if (!this.app.vault.getAbstractFileByPath(modelPath)) {
+            new Notice('📥 正在下载语音模型(31MB)，请勿关闭…');
+            await this.downloadFile(MODEL_URL, modelPath);
+            new Notice('✅ 模型下载完成');
+        }
+
+        // 下载 whisper 引擎
+        const jsPath = `${this.whisperDir}/whisper-main.js`;
+        if (!this.app.vault.getAbstractFileByPath(jsPath)) {
+            await this.downloadFile(WHISPER_JS_URL, jsPath);
+        }
+
+        // 加载引擎
+        await this.loadWhisperEngine(jsPath);
+        this.engineReady = true;
+        new Notice('✅ 语音引擎就绪');
     }
 
     async downloadFile(url: string, destPath: string) {
@@ -66,13 +64,54 @@ export default class VoiceTranscriberPlugin extends Plugin {
         if (resp.status !== 200) {
             throw new Error(`下载失败: HTTP ${resp.status}`);
         }
-        // 将 ArrayBuffer 写入 vault
-        const binary = resp.arrayBuffer;
-        await this.app.vault.createBinary(destPath, binary);
+        await this.app.vault.createBinary(destPath, resp.arrayBuffer);
     }
 
+    // 加载并执行 whisper-main.js（emscripten 单文件 WASM 模块）
+    async loadWhisperEngine(jsPath: string) {
+        const g = window as any;
+
+        // 读取 JS 源码（用二进制读，避免编码问题）
+        const bin = await this.app.vault.adapter.readBinary(jsPath);
+        const code = new TextDecoder('utf-8').decode(bin);
+
+        // 预置全局 Module 对象（emscripten 约定）
+        if (!g.Module || typeof g.Module !== 'object') {
+            g.Module = {};
+        }
+        g.Module.print = (t: string) => console.log('[whisper]', t);
+        g.Module.printErr = (t: string) => console.error('[whisper]', t);
+
+        // 等待 embind 导出就绪（init / full_default 可用）
+        const ready = new Promise<void>((resolve, reject) => {
+            const timer = setTimeout(() => reject(new Error('引擎加载超时')), 90000);
+            const check = () => {
+                if (typeof g.Module.init === 'function' && typeof g.Module.full_default === 'function') {
+                    clearTimeout(timer);
+                    resolve();
+                } else {
+                    setTimeout(check, 300);
+                }
+            };
+            const orig = g.Module.onRuntimeInitialized;
+            g.Module.onRuntimeInitialized = () => {
+                if (typeof orig === 'function') orig();
+                check();
+            };
+            setTimeout(check, 300);
+        });
+
+        // 执行引擎代码
+        const fn = new Function(code);
+        fn.call(g);
+
+        await ready;
+    }
+
+    // ===== 转写 =====
+
     async selectAndTranscribe() {
-        if (!this.whisperReady) {
+        if (!this.engineReady) {
             new Notice('⚠️ 语音引擎尚未就绪，请稍后重试');
             return;
         }
@@ -91,7 +130,7 @@ export default class VoiceTranscriberPlugin extends Plugin {
                 await this.appendToDailyNote(text, file.name);
                 new Notice('✅ 转写完成！');
             } catch (err) {
-                console.error('Transcribe failed:', err);
+                console.error('转写失败:', err);
                 new Notice('❌ 转写失败: ' + (err as Error).message);
             }
         };
@@ -99,19 +138,13 @@ export default class VoiceTranscriberPlugin extends Plugin {
     }
 
     async transcribeFile(file: File): Promise<string> {
-        // 读取文件为 ArrayBuffer
+        // 读取文件并解码为 16kHz 单声道 PCM
         const buffer = await file.arrayBuffer();
-
-        // 使用 AudioContext 解码音频为 PCM
         const audioCtx = new (window.AudioContext || (window as any).webkitAudioContext)();
         const audioBuffer = await audioCtx.decodeAudioData(buffer);
-
-        // 混音为单声道，重采样到 16kHz
         const pcmData = this.convertToMono16k(audioBuffer);
 
-        // 通过 whisper.wasm 进行转写
-        const text = await this.runWhisper(pcmData);
-        return text;
+        return await this.runWhisper(pcmData);
     }
 
     convertToMono16k(audioBuffer: AudioBuffer): Float32Array {
@@ -140,7 +173,6 @@ export default class VoiceTranscriberPlugin extends Plugin {
         const ratio = targetRate / sampleRate;
         const newLength = Math.round(length * ratio);
         const result = new Float32Array(newLength);
-
         for (let i = 0; i < newLength; i++) {
             const srcIdx = i / ratio;
             const idxFloor = Math.floor(srcIdx);
@@ -155,63 +187,37 @@ export default class VoiceTranscriberPlugin extends Plugin {
     }
 
     async runWhisper(pcmData: Float32Array): Promise<string> {
-        // 使用 whisper.wasm 进行转写
-        // 这里需要加载 whisper-main.js 并通过其 Module API 调用
-        
-        return new Promise((resolve, reject) => {
-            try {
-                // 检查 whisper 模块是否已加载
-                const mod = (window as any).WhisperModule;
-                if (!mod) {
-                    reject(new Error('Whisper 引擎未加载'));
-                    return;
-                }
+        const g = window as any;
+        if (typeof g.Module?.init !== 'function' || typeof g.Module?.full_default !== 'function') {
+            throw new Error('语音引擎未加载');
+        }
 
-                // 调用 whisper API
-                // 这里的实际 API 取决于 whisper.cpp WASM 编译的导出
-                // 标准用法：
-                // 1. whisper_init_from_file(modelPath)
-                // 2. whisper_full(ctx, params, pcmData, pcmLength)
-                // 3. whisper_full_get_segment_text(ctx, i)
-                
-                const ctx = mod.whisper_init_from_file(
-                    this.app.vault.adapter.getResourcePath(`${this.modelPath}/ggml-tiny-q5_1.bin`)
-                );
-                
-                if (!ctx) {
-                    reject(new Error('模型加载失败'));
-                    return;
-                }
+        // 首次：把模型写入 WASM 虚拟文件系统
+        if (!this.fsModelLoaded) {
+            const modelPath = `${this.whisperDir}/ggml-tiny-q5_1.bin`;
+            const modelBin = await this.app.vault.adapter.readBinary(modelPath);
+            try { g.Module.FS_unlink('whisper.bin'); } catch (_) {}
+            g.Module.FS_createDataFile('/', 'whisper.bin', new Uint8Array(modelBin), true, true);
+            this.fsModelLoaded = true;
+        }
 
-                // 设置参数
-                const params = mod.whisper_full_default_params(0); // WHISPER_SAMPLING_GREEDY
-                params.language = 'zh';
-                params.translate = false;
-                params.print_realtime = false;
-                params.print_progress = false;
-
-                // 运行转写
-                const result = mod.whisper_full(ctx, params, pcmData, pcmData.length);
-                if (result !== 0) {
-                    mod.whisper_free(ctx);
-                    reject(new Error('转写失败'));
-                    return;
-                }
-
-                // 获取结果
-                const nSegments = mod.whisper_full_n_segments(ctx);
-                let text = '';
-                for (let i = 0; i < nSegments; i++) {
-                    text += mod.whisper_full_get_segment_text(ctx, i);
-                }
-
-                mod.whisper_free(ctx);
-                resolve(text.trim());
-            } catch (err) {
-                reject(err);
+        // 首次：初始化 whisper 实例
+        if (!this.instance) {
+            this.instance = g.Module.init('whisper.bin');
+            if (!this.instance) {
+                throw new Error('模型加载失败');
             }
-        });
+        }
+
+        // 转写（语言中文，4线程，不翻译）
+        const text = g.Module.full_default(this.instance, pcmData, 'zh', 4, false);
+        if (!text) {
+            throw new Error('未识别到有效文字');
+        }
+        return String(text).trim();
     }
+
+    // ===== 保存笔记 =====
 
     async appendToDailyNote(text: string, fileName: string) {
         const folderPath = '语音转写';
