@@ -1,6 +1,6 @@
 import { App, Notice, Plugin, TFile, requestUrl } from 'obsidian';
 
-// 模型下载地址（从 GitHub Release 获取）
+// 模型下载地址（首次使用时自动下载，从 GitHub Release 获取更稳定）
 const MODEL_URL = 'https://github.com/wpjiang0570-commits/obsidian-voice-transcriber/releases/download/v2.0.0/ggml-tiny-q5_1.bin';
 const WHISPER_JS_URL = 'https://github.com/wpjiang0570-commits/obsidian-voice-transcriber/releases/download/v2.0.0/whisper-main.js';
 
